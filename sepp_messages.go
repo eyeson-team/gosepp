@@ -268,6 +268,8 @@ type MsgSourceUpdateData struct {
 	TextOverlay        *bool       `json:"tovl,omitempty"`
 	PresenterSrc       *int        `json:"psrc,omitempty"`
 	DesktopstreamerSrc *int        `json:"dsrc,omitempty"`
+	BgImgID            *string     `json:"bg_img_id,omitempty"`
+	FgImgID            *string     `json:"fg_img_id,omitempty"`
 }
 
 // MsgSourceUpdate message
