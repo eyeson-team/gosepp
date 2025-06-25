@@ -26,6 +26,7 @@ type Call struct {
 	logger              Logger
 	customCAFile        string
 	platform            string
+	insecureSkipVerify  bool
 }
 
 // CallOption defines the options interface
@@ -36,6 +37,12 @@ type CallOption func(*Call)
 func WithCustomCAFile(customCAFile string) CallOption {
 	return func(c *Call) {
 		c.customCAFile = customCAFile
+	}
+}
+
+func WithInsecureSkipVerify() CallOption {
+	return func(c *Call) {
+		c.insecureSkipVerify = true
 	}
 }
 
@@ -55,10 +62,11 @@ func NewCall(callInfo CallInfoInterface, logger Logger, options ...CallOption) (
 	}
 
 	call := &Call{
-		confID:   callInfo.GetConfID(),
-		clientID: callInfo.GetClientID(),
-		termCh:   make(chan bool),
-		logger:   logger,
+		confID:             callInfo.GetConfID(),
+		clientID:           callInfo.GetClientID(),
+		termCh:             make(chan bool),
+		logger:             logger,
+		insecureSkipVerify: false,
 	}
 
 	for _, opt := range options {
@@ -77,7 +85,14 @@ func NewCall(callInfo CallInfoInterface, logger Logger, options ...CallOption) (
 			return nil, fmt.Errorf("Failed to append CAcert")
 		}
 		tlsConfig = &tls.Config{
-			RootCAs: caCertPool,
+			RootCAs:            caCertPool,
+			InsecureSkipVerify: call.insecureSkipVerify,
+		}
+	}
+
+	if call.insecureSkipVerify {
+		tlsConfig = &tls.Config{
+			InsecureSkipVerify: call.insecureSkipVerify,
 		}
 	}
 
