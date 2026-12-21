@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io/ioutil"
+	"sync"
 )
 
 // CallID custom callID type
@@ -15,6 +16,7 @@ type CallID string
 type Call struct {
 	sepp                *GoSepp
 	confID              string
+	mu                  sync.Mutex // guards callID and cancel
 	clientID            string
 	callID              CallID
 	terminationHandler  func()
@@ -179,12 +181,15 @@ func startDispatch(ctx context.Context, logger Logger, sepp *GoSepp,
 // Start the call. On success the call-id and sdp is returned,
 // else an error.
 func (c *Call) Start(ctx context.Context, sdp Sdp, displayname string) (*CallID, *Sdp, error) {
+	c.mu.Lock()
 	if len(c.callID) > 0 {
+		c.mu.Unlock()
 		return nil, nil, fmt.Errorf("call already in progress")
 	}
 
 	callCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	c.mu.Unlock()
 
 	// wait for connected
 	select {
@@ -226,7 +231,9 @@ func (c *Call) Start(ctx context.Context, sdp Sdp, displayname string) (*CallID,
 				continue
 			case *MsgCallAccepted:
 				callID := CallID(m.Data.CallID)
+				c.mu.Lock()
 				c.callID = callID
+				c.mu.Unlock()
 				// start dispatcher as goroutine
 				go startDispatch(callCtx, c.logger, c.sepp, c.terminationHandler,
 					c.sdpUpdateHandler, c.memberlistHandler, c.sourceUpdateHandler,
@@ -245,10 +252,21 @@ func (c *Call) Start(ctx context.Context, sdp Sdp, displayname string) (*CallID,
 
 }
 
+// activeCallID returns the id of the active call or an error if there is none.
+func (c *Call) activeCallID() (CallID, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.callID) == 0 {
+		return "", fmt.Errorf("no active call")
+	}
+	return c.callID, nil
+}
+
 // Terminate the active call.
 func (c *Call) Terminate(ctx context.Context) error {
-	if len(c.callID) == 0 {
-		return fmt.Errorf("no active call")
+	callID, err := c.activeCallID()
+	if err != nil {
+		return err
 	}
 	// send start call message
 	if err := c.sepp.SendMsg(MsgCallTerminate{
@@ -258,7 +276,7 @@ func (c *Call) Terminate(ctx context.Context) error {
 			To:   c.confID,
 		},
 		Data: MsgCallTerminateData{
-			CallID: string(c.callID)},
+			CallID: string(callID)},
 	}); err != nil {
 		return fmt.Errorf("failed to send message: %s", err)
 	}
@@ -275,8 +293,9 @@ func (c *Call) Terminate(ctx context.Context) error {
 
 // UpdateSDP sends and sdp update to the remote end.
 func (c *Call) UpdateSDP(ctx context.Context, sdp Sdp) error {
-	if len(c.callID) == 0 {
-		return fmt.Errorf("no active call")
+	callID, err := c.activeCallID()
+	if err != nil {
+		return err
 	}
 	// send start call message
 	if err := c.sepp.SendMsg(MsgSdpUpdate{
@@ -286,7 +305,7 @@ func (c *Call) UpdateSDP(ctx context.Context, sdp Sdp) error {
 			To:   c.confID,
 		},
 		Data: MsgSdpUpdateData{
-			CallID: string(c.callID),
+			CallID: string(callID),
 			Sdp:    sdp},
 	}); err != nil {
 		return fmt.Errorf("failed to send message: %s", err)
@@ -296,8 +315,9 @@ func (c *Call) UpdateSDP(ctx context.Context, sdp Sdp) error {
 
 // TurnOffVideo mutes or unmute video
 func (c *Call) TurnOffVideo(ctx context.Context, off bool) error {
-	if len(c.callID) == 0 {
-		return fmt.Errorf("no active call")
+	callID, err := c.activeCallID()
+	if err != nil {
+		return err
 	}
 	if err := c.sepp.SendMsg(MsgMuteVideo{
 		MsgBase: MsgBase{
@@ -306,7 +326,7 @@ func (c *Call) TurnOffVideo(ctx context.Context, off bool) error {
 			To:   c.confID,
 		},
 		Data: MsgMuteVideoData{
-			CallID: string(c.callID),
+			CallID: string(callID),
 			On:     off},
 	}); err != nil {
 		return fmt.Errorf("failed to send message: %s", err)
@@ -318,8 +338,11 @@ func (c *Call) TurnOffVideo(ctx context.Context, off bool) error {
 // Shuts down connection to the signaling service,
 // but does _not_ terminate the call.
 func (c *Call) Close() {
-	if c.cancel != nil {
-		c.cancel()
+	c.mu.Lock()
+	cancel := c.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	if c.sepp != nil {
 		c.sepp.Stop()
