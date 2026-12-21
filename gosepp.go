@@ -38,14 +38,15 @@ const SeppEndpoint string = "wss://sig.eyeson.com/call"
 // GoSepp Confserver signaling.
 type GoSepp struct {
 	wsURL             *url.URL
+	wsClientMu        sync.Mutex
 	wsClient          *websocket.Conn
-	run               bool
 	rcvCh             chan MsgInterface
 	wsDialer          *websocket.Dialer
 	senderWaitGroup   sync.WaitGroup
 	receiverWaitGroup sync.WaitGroup
 	sendCh            chan []byte
 	connectStatusCh   chan bool
+	receiverCtx       context.Context
 	receiverCtxCancel context.CancelFunc
 	authToken         string
 	logger            Logger
@@ -72,13 +73,13 @@ func NewGoSepp(baseURL, authToken string, tlsConfig *tls.Config,
 		wsDialer:          &d,
 		sendCh:            make(chan []byte, 1),
 		connectStatusCh:   make(chan bool, 1),
+		receiverCtx:       receiverCtx,
 		receiverCtxCancel: receiverCancel,
-		run:               true,
 		authToken:         authToken,
 		logger:            logger}
 
 	rtm.start(receiverCtx)
-	rtm.sender()
+	rtm.sender(receiverCtx)
 	return rtm, nil
 }
 
@@ -138,7 +139,7 @@ func (rtm *GoSepp) ConnectStatusCh() chan bool {
 	return rtm.connectStatusCh
 }
 
-func (rtm *GoSepp) connect(parentCtx context.Context) error {
+func (rtm *GoSepp) connect(parentCtx context.Context) (*websocket.Conn, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 	defer cancel()
 
@@ -147,30 +148,47 @@ func (rtm *GoSepp) connect(parentCtx context.Context) error {
 		requestHeader.Add("Authorization", fmt.Sprintf("Bearer %s", rtm.authToken))
 	}
 	c, _, err := rtm.wsDialer.DialContext(ctx, rtm.wsURL.String(), requestHeader)
-	if err == nil {
-		rtm.wsClient = c
+	if err != nil {
+		return nil, err
 	}
-	return err
+
+	rtm.wsClientMu.Lock()
+	defer rtm.wsClientMu.Unlock()
+	// Stop might have closed the previous client while dialing.
+	if parentCtx.Err() != nil {
+		c.Close()
+		return nil, parentCtx.Err()
+	}
+	rtm.wsClient = c
+	return c, nil
+}
+
+// client returns the current websocket client, or nil if not connected yet.
+func (rtm *GoSepp) client() *websocket.Conn {
+	rtm.wsClientMu.Lock()
+	defer rtm.wsClientMu.Unlock()
+	return rtm.wsClient
 }
 
 // Stop the internal messaging loop.
 func (rtm *GoSepp) Stop() {
 
-	// 1. stop receive-path
-	rtm.run = false
-	if wsClient := rtm.wsClient; wsClient != nil {
-		wsClient.Close()
-	}
-
 	// cancel receiver-ctx. So any possible running connect
-	// will return.
+	// will return and sender and receiver are signaled to exit.
 	rtm.receiverCtxCancel()
+
+	// stop receive-path
+	rtm.wsClientMu.Lock()
+	if rtm.wsClient != nil {
+		rtm.wsClient.Close()
+	}
+	rtm.wsClientMu.Unlock()
+
 	rtm.receiverWaitGroup.Wait()
 	// receiver is done now. So it's save to close the rcvCh
 	close(rtm.rcvCh)
 	close(rtm.connectStatusCh)
 
-	close(rtm.sendCh)
 	rtm.senderWaitGroup.Wait()
 }
 
@@ -184,35 +202,38 @@ func (rtm *GoSepp) SendMsg(msg interface{}) error {
 	if err != nil {
 		return err
 	}
-	if rtm.run {
-		rtm.sendCh <- b
-	} else {
+	// check first, as select picks randomly if both cases are ready
+	if rtm.receiverCtx.Err() != nil {
+		return fmt.Errorf("Not running")
+	}
+	select {
+	case rtm.sendCh <- b:
+	case <-rtm.receiverCtx.Done():
 		return fmt.Errorf("Not running")
 	}
 	return nil
 
 }
 
-func (rtm *GoSepp) sender() {
+func (rtm *GoSepp) sender(ctx context.Context) {
 	rtm.senderWaitGroup.Add(1)
 	go func() {
 		defer rtm.senderWaitGroup.Done()
 		for {
 			pingInterval := time.After(3 * time.Second)
 			select {
+			case <-ctx.Done():
+				// exit sender
+				return
 			case <-pingInterval:
-				if wsClient := rtm.wsClient; wsClient != nil {
+				if wsClient := rtm.client(); wsClient != nil {
 					err := wsClient.WriteMessage(websocket.PingMessage, []byte("keepalive"))
 					if err != nil {
 						rtm.logger.Warn("failed to send ping")
 					}
 				}
-			case msg, ok := <-rtm.sendCh:
-				if !ok {
-					// exit sender
-					return
-				}
-				if wsClient := rtm.wsClient; wsClient != nil {
+			case msg := <-rtm.sendCh:
+				if wsClient := rtm.client(); wsClient != nil {
 					err := wsClient.WriteMessage(websocket.TextMessage, msg)
 					if err != nil {
 						rtm.logger.Warn("failed to send.")
@@ -228,24 +249,38 @@ func (rtm *GoSepp) start(ctx context.Context) {
 
 	go func() {
 		defer rtm.receiverWaitGroup.Done()
-		for rtm.run == true {
+		for ctx.Err() == nil {
 			// try to connect
-			err := rtm.connect(ctx)
+			wsClient, err := rtm.connect(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				rtm.logger.Warn("Failed to connect to %s [%s]. Retrying.", rtm.wsURL, err)
-				rtm.connectStatusCh <- false
-				if rtm.run {
-					time.Sleep(2 * time.Second)
+				select {
+				case rtm.connectStatusCh <- false:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-time.After(2 * time.Second):
+				case <-ctx.Done():
+					return
 				}
 				continue
 			}
-			rtm.connectStatusCh <- true
+			select {
+			case rtm.connectStatusCh <- true:
+			case <-ctx.Done():
+				return
+			}
 
 			// start recv and send loop
 			for {
-				messageType, message, err := rtm.wsClient.ReadMessage()
+				messageType, message, err := wsClient.ReadMessage()
 				if err != nil {
 					rtm.logger.Warn("read failed with: %s.", err)
+					wsClient.Close()
 					// Note, breaking the inner for loop here, triggering
 					// a new reconnect.
 					break
@@ -270,7 +305,11 @@ func (rtm *GoSepp) start(ctx context.Context) {
 						rtm.logger.Warn("Failed to unmarshal.")
 						continue
 					}
-					rtm.rcvCh <- interf
+					select {
+					case rtm.rcvCh <- interf:
+					case <-ctx.Done():
+						return
+					}
 				}
 			}
 		}
